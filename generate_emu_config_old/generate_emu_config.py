@@ -347,53 +347,94 @@ def get_stats_schema(client, game_id, owner_id):
     return client.wait_msg(EMsg.ClientGetUserStatsResponse, timeout=5)
 
 def download_achievement_images(game_id : int, image_names : set[str], output_folder : str):
-    print(f"[ ] Found {len(image_names)} achievements images --- downloading to <OUT_DIR>\\steam_settings\\img folder")
+    total = len(image_names)
+    print(f"[ ] Found {total} achievements images --- downloading to <OUT_DIR>\\steam_settings\\img folder")
 
-    q : queue.Queue[str] = queue.Queue()
+    if not total:
+        return
+
+    cdns = [
+        ("Shared Akamai", "https://shared.akamai.steamstatic.com/community_assets/images/apps/"),
+        ("Shared Fastly", "https://shared.fastly.steamstatic.com/community_assets/images/apps/"),
+        ("Legacy Akamai", "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/"),
+        ("Legacy Cloudflare", "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/"),
+    ]
+    num_threads = min(10, total)
+    print(f"[ ] Downloading achievement images ({num_threads} threads)")
+
+    q : queue.Queue = queue.Queue()
+    lock = threading.Lock()
+    downloaded = {label: 0 for label, _ in cdns}
+    failed = {}
 
     def downloader_thread():
-        while True:
-            name = q.get()
-            if name is None:
-                q.task_done()
-                return
-            
-            succeeded = False
-            for u in [
-                "https://shared.fastly.steamstatic.com/community_assets/images/apps/",
-                "https://shared.akamai.steamstatic.com/community_assets/images/apps/",
-                "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/",
-                "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/",
-            ]:
-                url = "{}{}/{}".format(u, game_id, name)
+        # Each worker has its own session and reuses HTTPS connections.
+        with requests.Session() as session:
+            while True:
+                name = q.get()
                 try:
-                    response = requests.get(url, allow_redirects=True)
-                    response.raise_for_status()
-                    image_data = response.content
-                    with open(os.path.join(output_folder, name), "wb") as f:
-                        f.write(image_data)
-                    succeeded = True
-                    break
-                except Exception as e:
-                    print("____ HTTPError downloading", url, file=sys.stderr)
-                    traceback.print_exception(e, file=sys.stderr)
-            if not succeeded:
-                print("____ Error, could not download", name)
+                    if name is None:
+                        return
 
-            q.task_done()
+                    errors = []
+                    for label, base_url in cdns:
+                        url = f"{base_url}{game_id}/{name}"
+                        try:
+                            with session.get(url, allow_redirects=True, timeout=(5, 15)) as response:
+                                response.raise_for_status()
+                                image_data = response.content
+                                content_type = response.headers.get("Content-Type", "").lower()
+                                if not image_data or not content_type.startswith("image/"):
+                                    raise ValueError("Empty or non-image response")
+                        except (requests.exceptions.RequestException, ValueError) as ex:
+                            # A failed CDN attempt is not a failed image.
+                            errors.append(f"{label}: {type(ex).__name__}: {ex}")
+                            continue
 
-    num_threads = 50
+                        try:
+                            with open(os.path.join(output_folder, name), "wb") as f:
+                                f.write(image_data)
+                        except OSError as ex:
+                            # A local disk error cannot be fixed by switching CDN.
+                            with lock:
+                                failed[name] = f"Cannot save image: {ex}"
+                            break
 
-    for i in range(num_threads):
-        threading.Thread(target=downloader_thread, daemon=True).start()
+                        with lock:
+                            downloaded[label] += 1
+                        break
+                    else:
+                        with lock:
+                            failed[name] = "; ".join(errors)
+                except Exception as ex:
+                    # Keep workers alive even on an unexpected per-image error.
+                    with lock:
+                        failed[name] = f"{type(ex).__name__}: {ex}"
+                finally:
+                    q.task_done()
 
-    for name in image_names:
+    threads = []
+    for _ in range(num_threads):
+        t = threading.Thread(target=downloader_thread, daemon=True)
+        t.start()
+        threads.append(t)
+
+    for name in sorted(image_names):
         q.put(name)
-    q.join()
-
-    for i in range(num_threads):
+    for _ in threads:
         q.put(None)
     q.join()
+    for t in threads:
+        t.join()
+
+    successful = sum(downloaded.values())
+    status = "OK" if not failed else "WARN"
+    print(f"[{status}] Achievement images downloaded: {successful}/{total} | Failed: {len(failed)}")
+    print("[ ] CDN: " + ", ".join(f"{label}={count}" for label, count in downloaded.items()))
+
+    for name, reason in sorted(failed.items()):
+        print(f"[WARN] Could not download/save {name}: {reason}", file=sys.stderr)
+
 
 def generate_achievement_stats(client, game_id : int, output_directory, backup_directory) -> list[dict]:
     stats_schema_found = None
