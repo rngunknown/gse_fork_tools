@@ -846,6 +846,32 @@ def help():
     print("")
 
 
+def _fixed_ws_handle_events(self):
+    if not hasattr(self, '_ws_msg_buf'):
+        self._ws_msg_buf = bytearray()
+    for event in self.ws.events():
+        if isinstance(event, wsevents.AcceptConnection):
+            self._ws_msg_buf.clear()
+            self.event_connected.set()
+        elif isinstance(event, wsevents.BytesMessage):
+            self._ws_msg_buf.extend(event.data)
+            if event.message_finished:
+                self.recv_queue.put(bytes(self._ws_msg_buf))
+                self._ws_msg_buf.clear()
+        elif isinstance(event, wsevents.Ping):
+            try:
+                self.socket.sendall(self.ws.send(event.response()))
+            except OSError:
+                pass
+        elif isinstance(event, wsevents.CloseConnection):
+            self._ws_msg_buf.clear()
+            if self.ws.state == ConnectionState.REMOTE_CLOSING:
+                try:
+                    self.socket.sendall(self.ws.send(event.response()))
+                except OSError:
+                    pass
+
+
 def main():
     USERNAME = ""
     PASSWORD = ""
@@ -1076,7 +1102,8 @@ def main():
         help()
         sys.exit(1)
     
-    client = SteamClient()
+    WebsocketConnection._handle_events = _fixed_ws_handle_events
+    client = SteamClient(protocol=SteamClient.PROTOCOL_WEBSOCKET)
 
     USERNAME = "" 
     PASSWORD = ""
