@@ -11,6 +11,9 @@ from steam.core.msg import MsgProto
 from configobj import ConfigObj
 from search_engines_scraper.search_engines.engines import Bing
 from search_engines_scraper.search_engines.engines import Google
+from steam.core.connection import WebsocketConnection
+from wsproto import events as wsevents
+from wsproto.connection import ConnectionState
 import os
 import re
 import sys
